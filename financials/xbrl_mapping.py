@@ -22,8 +22,10 @@ Values are kept as the SEC publishes them: payments (capex, dividends,
 repurchases) are positive amounts, flows may be negative. A figure the company
 does not publish (a bank has no operating income) stays ``None``: a bank or an
 insurer has an unclassified balance sheet, so its current assets and liabilities
-stay ``None`` too, never zero. Only published facts are read: a figure the
-company does not tag (the income before tax of Airbus) is never computed here.
+stay ``None`` too, never zero, and ``FiscalYear.classified_balance_sheet`` tells
+such a balance sheet from a line the company did not tag. Only published facts are
+read: a figure the company does not tag (the income before tax of Airbus) is never
+computed here.
 """
 
 from __future__ import annotations
@@ -188,11 +190,17 @@ COLUMNS: tuple[Column, ...] = (
         ("ShortTermInvestments", "MarketableSecuritiesCurrent"),
         ("CurrentInvestments",),
     ),
+    # The receivables from customers first (days sales outstanding), as for the
+    # payables: TotalEnergies, Novo Nordisk and Airbus tag only them. The wider
+    # trade and other receivables (Pernod Ricard) only without them. US GAAP: the
+    # same receivables tagged without "current" (equal to the current ones for two
+    # listed filers in three that tag both), then the receivables with the other
+    # current receivables; never the loans and notes (a lender's book).
     _column(
         "accounts_receivable",
         "balance",
-        ("AccountsReceivableNetCurrent",),
-        ("TradeAndOtherCurrentReceivables",),
+        ("AccountsReceivableNetCurrent", "AccountsReceivableNet", "ReceivablesNetCurrent"),
+        ("CurrentTradeReceivables", "TradeAndOtherCurrentReceivables"),
     ),
     _column("inventory", "balance", ("InventoryNet",), ("Inventories",)),
     _column("goodwill", "balance", ("Goodwill",), ("Goodwill",)),
@@ -202,10 +210,18 @@ COLUMNS: tuple[Column, ...] = (
         ("IntangibleAssetsNetExcludingGoodwill",),
         ("IntangibleAssetsOtherThanGoodwill",),
     ),
+    # Without the debt alone, the debt with the finance leases, as for the net PPE:
+    # between 0.91 and 1.16 times the debt alone for eight listed filers in ten that
+    # tag both.
     _column(
         "long_term_debt",
         "balance",
-        ("LongTermDebtNoncurrent", "LongTermDebt"),
+        (
+            "LongTermDebtNoncurrent",
+            "LongTermDebt",
+            "LongTermDebtAndCapitalLeaseObligations",
+            "LongTermDebtAndCapitalLeaseObligationsIncludingCurrentMaturities",
+        ),
         ("LongtermBorrowings",),
     ),
     _column(
@@ -248,11 +264,13 @@ COLUMNS: tuple[Column, ...] = (
         ("PropertyPlantAndEquipment", "PropertyPlantAndEquipmentIncludingRightofuseAssets"),
     ),
     # The payables to the suppliers first (days payable); the wider trade and other
-    # payables only without them. US GAAP: never the accrued liabilities added.
+    # payables only without them. US GAAP: the trade payables when the payables are
+    # not tagged; never the accrued liabilities added (2.5 to 2.7 times the payables at
+    # the median of the listed filers that tag both).
     _column(
         "accounts_payable",
         "balance",
-        ("AccountsPayableCurrent",),
+        ("AccountsPayableCurrent", "AccountsPayableTradeCurrent"),
         ("TradeAndOtherCurrentPayablesToTradeSuppliers", "TradeAndOtherCurrentPayables"),
     ),
     # Cash flow statement
@@ -293,10 +311,12 @@ COLUMNS: tuple[Column, ...] = (
             "DividendsPaidClassifiedAsFinancingActivities",
         ),
     ),
+    # Without the common shares alone, the repurchases of any equity (preferred
+    # shares included): the same amount for most filers that tag both.
     _column(
         "stock_repurchases",
         "cashflow",
-        ("PaymentsForRepurchaseOfCommonStock",),
+        ("PaymentsForRepurchaseOfCommonStock", "PaymentsForRepurchaseOfEquity"),
         ("PaymentsToAcquireOrRedeemEntitysShares",),
     ),
     _column(
@@ -307,13 +327,37 @@ COLUMNS: tuple[Column, ...] = (
             "DepreciationAmortizationAndAccretionNet",
             "DepreciationAndAmortization",
         ),
-        ("DepreciationAndAmortisationExpense",),
+        # IFRS filers rarely tag the expense itself: Airbus, Pernod Ricard and BNP Paribas
+        # tag the adjustment of the cash flow statement, of the same nature as the US
+        # GAAP line. Never the adjustment that adds the impairment losses (TotalEnergies,
+        # Novo Nordisk): a figure of another scope, which stays None.
+        (
+            "DepreciationAndAmortisationExpense",
+            "AdjustmentsForDepreciationAndAmortisationExpense",
+        ),
     ),
 )
 
 COLUMNS_BY_NAME = {column.name: column for column in COLUMNS}
+# The totals of a balance sheet presented as current and non-current (IAS 1, ASC 210),
+# the variants other than held for sale included. A bank, an insurer or a company
+# that presents its balance sheet by liquidity tags none of them: its current assets
+# and liabilities are not missing, they do not exist.
+BALANCE_PRESENTATION_CONCEPTS = frozenset(
+    {
+        *COLUMNS_BY_NAME["total_current_assets"].concepts,
+        *COLUMNS_BY_NAME["total_current_liabilities"].concepts,
+        (US_GAAP, "AssetsNoncurrent"),
+        (US_GAAP, "LiabilitiesNoncurrent"),
+        (IFRS, "NoncurrentAssets"),
+        (IFRS, "NoncurrentLiabilities"),
+    }
+)
 # The concepts Fonrex reads: only their facts are kept.
-MAPPED_CONCEPTS = frozenset(pair for column in COLUMNS for pair in column.concepts)
+MAPPED_CONCEPTS = (
+    frozenset(pair for column in COLUMNS for pair in column.concepts)
+    | BALANCE_PRESENTATION_CONCEPTS
+)
 # The columns that date a fiscal year: a year is a period one of them covers.
 _YEAR_COLUMNS = ("revenue", "net_income", "operating_cashflow")
 
@@ -457,6 +501,10 @@ class FiscalYear:
     figures: dict[str, Figure] = field(default_factory=dict)
     # A figure left out because it is not plausible, and why (ESEF: an error of scale).
     warnings: list[str] = field(default_factory=list)
+    # True: one total of a current / non-current presentation is published at the date
+    # of the balance sheet. False: a balance sheet (total assets) without any of them,
+    # as a bank, an insurer or a presentation by liquidity gives. None: no balance sheet.
+    classified_balance_sheet: bool | None = None
 
     def value(self, column: str) -> Decimal | None:
         figure = self.figures.get(column)
@@ -488,8 +536,12 @@ def _unit_for(column: Column, currency: str) -> str:
 
 
 def annual_statements(rows: Iterable[FactRow]) -> list[FiscalYear]:
-    """The fiscal years of a company, most recent first, from its stored facts."""
-    rows = list(rows)
+    """The fiscal years of a company, most recent first, from its stored facts.
+
+    Only the balances and the fiscal years are read: a half-year or a quarter given by
+    mistake never becomes a fiscal year of its own.
+    """
+    rows = [row for row in rows if row.duration_days == 0 or _is_fiscal_year(row.duration_days)]
     currency = reporting_currency(rows)
     if currency is None:
         return []
@@ -523,8 +575,19 @@ def annual_statements(rows: Iterable[FactRow]) -> list[FiscalYear]:
                         row.value, taxonomy, concept, unit, row.accession, row.form, row.filed
                     )
                     break
+        year.classified_balance_sheet = _classified(by_key, currency, end, year)
         years.append(year)
     return years
+
+
+def _classified(by_key, currency: str, end: date, year: FiscalYear) -> bool | None:
+    """Whether the balance sheet at ``end`` is presented as current and non-current."""
+    if any(
+        (taxonomy, concept, currency, end, 0) in by_key
+        for taxonomy, concept in BALANCE_PRESENTATION_CONCEPTS
+    ):
+        return True
+    return False if year.value("total_assets") is not None else None
 
 
 def _fact_at(by_key, by_concept, taxonomy, concept, unit, end, instant) -> FactRow | None:

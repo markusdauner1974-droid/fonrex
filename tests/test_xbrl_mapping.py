@@ -15,8 +15,10 @@ import pytest
 
 from financials.providers.sec_edgar import SECEdgarProvider
 from financials.xbrl_mapping import (
+    BALANCE_PRESENTATION_CONCEPTS,
     COLUMNS,
     COLUMNS_BY_NAME,
+    MAPPED_CONCEPTS,
     FactRow,
     XbrlError,
     annual_statements,
@@ -265,8 +267,8 @@ def us_gaap_answer(**facts: tuple[str | None, int]) -> dict:
 class TestLinesOfTheRatios:
     """The lines added for the ratios and scores (issue #70, phase 3), US GAAP side.
 
-    The reduced answers of ``tests/fixtures/sec/`` hold only the concepts read before;
-    these answers carry one fact per concept.
+    Their figures on the real answers are in ``expected.json``; these answers carry one
+    fact per concept, to test the order of the concepts of a line.
     """
 
     YEAR = "2025-01-01"
@@ -345,11 +347,125 @@ class TestLinesOfTheRatios:
         year = self.year(AccountsPayableAndAccruedLiabilitiesCurrent=(None, 150))
         assert year.value("accounts_payable") is None
 
+    def test_trade_payables_only_without_the_payables(self):
+        both = self.year(AccountsPayableCurrent=(None, 90), AccountsPayableTradeCurrent=(None, 70))
+        trade = self.year(AccountsPayableTradeCurrent=(None, 70))
+        assert (both.value("accounts_payable"), trade.value("accounts_payable")) == (
+            Decimal(90),
+            Decimal(70),
+        )
+
+    def test_receivables_the_current_ones_first_then_with_the_other_receivables(self):
+        current = self.year(
+            AccountsReceivableNetCurrent=(None, 80),
+            AccountsReceivableNet=(None, 85),
+            ReceivablesNetCurrent=(None, 95),
+        )
+        not_current = self.year(AccountsReceivableNet=(None, 85), ReceivablesNetCurrent=(None, 95))
+        with_others = self.year(ReceivablesNetCurrent=(None, 95))
+        assert [
+            year.value("accounts_receivable") for year in (current, not_current, with_others)
+        ] == [Decimal(80), Decimal(85), Decimal(95)]
+
+    def test_receivables_never_with_the_loans(self):
+        year = self.year(AccountsNotesAndLoansReceivableNetCurrent=(None, 400))
+        assert year.value("accounts_receivable") is None
+
+    def test_long_term_debt_with_the_finance_leases_only_without_the_debt_alone(self):
+        debt = self.year(
+            LongTermDebtNoncurrent=(None, 300), LongTermDebtAndCapitalLeaseObligations=(None, 320)
+        )
+        leases = self.year(
+            LongTermDebtAndCapitalLeaseObligations=(None, 320),
+            LongTermDebtAndCapitalLeaseObligationsIncludingCurrentMaturities=(None, 350),
+        )
+        with_current = self.year(
+            LongTermDebtAndCapitalLeaseObligationsIncludingCurrentMaturities=(None, 350)
+        )
+        assert [year.value("long_term_debt") for year in (debt, leases, with_current)] == [
+            Decimal(300),
+            Decimal(320),
+            Decimal(350),
+        ]
+
+    def test_repurchases_of_any_equity_only_without_the_common_shares(self):
+        common = self.year(
+            PaymentsForRepurchaseOfCommonStock=(self.YEAR, 50),
+            PaymentsForRepurchaseOfEquity=(self.YEAR, 55),
+        )
+        equity = self.year(PaymentsForRepurchaseOfEquity=(self.YEAR, 55))
+        assert (common.value("stock_repurchases"), equity.value("stock_repurchases")) == (
+            Decimal(50),
+            Decimal(55),
+        )
+
     def test_a_bank_has_no_current_assets_nor_liabilities(self):
         year = years("companyfacts_jpm.json")[date(2025, 12, 31)]
         assert year.value("total_assets") == Decimal("4424900000000")
         assert year.value("total_current_assets") is None  # never zero
         assert year.value("total_current_liabilities") is None
+        assert year.classified_balance_sheet is False
+
+
+class TestBalancePresentation:
+    """A balance sheet without current and non-current totals told from a missing line."""
+
+    YEAR = TestLinesOfTheRatios.YEAR
+
+    def year(self, **facts):
+        return TestLinesOfTheRatios().year(**facts)
+
+    @pytest.mark.parametrize(
+        "concept",
+        ["AssetsCurrent", "LiabilitiesCurrent", "AssetsNoncurrent", "LiabilitiesNoncurrent"],
+    )
+    def test_one_total_of_the_presentation_is_enough(self, concept):
+        year = self.year(Assets=(None, 5000), **{concept: (None, 100)})
+        assert year.classified_balance_sheet is True
+
+    def test_a_non_current_total_alone_is_not_a_current_line(self):
+        year = self.year(Assets=(None, 5000), AssetsNoncurrent=(None, 3000))
+        assert year.classified_balance_sheet is True
+        assert year.value("total_current_assets") is None  # not published, never computed
+
+    @pytest.mark.parametrize("name", list(COMPANIES))
+    def test_the_presentation_of_the_real_answers(self, name):
+        latest = next(iter(years(name).values()))
+        assert latest.classified_balance_sheet is EXPECTED[name]["classified_balance_sheet"]
+
+    def test_total_assets_without_any_current_total(self):
+        assert self.year(Assets=(None, 5000)).classified_balance_sheet is False
+
+    def test_no_balance_sheet(self):
+        assert self.year().classified_balance_sheet is None
+
+    def test_a_total_at_another_date_does_not_count(self):
+        answer = us_gaap_answer(Revenues=(self.YEAR, 1000), Assets=(None, 5000))
+        current = {"end": "2024-12-31", "val": 100, "accn": "0000000001-26-000001"}
+        current |= {"form": "10-K", "filed": "2026-02-20", "fy": 2025, "fp": "FY"}
+        answer["facts"]["us-gaap"]["AssetsCurrent"] = {"units": {"USD": [current]}}
+        (year,) = annual_statements(facts_to_rows("1", answer))
+        assert year.classified_balance_sheet is False
+
+    def test_the_totals_of_the_presentation_are_kept_from_the_sec(self):
+        rows = facts_to_rows(
+            "1",
+            us_gaap_answer(
+                Revenues=(self.YEAR, 1000), AssetsNoncurrent=(None, 3000), Unmapped=(None, 1)
+            ),
+        )
+        assert {row.concept for row in rows} == {"Revenues", "AssetsNoncurrent"}
+
+    def test_the_concepts_of_the_presentation(self):
+        assert {
+            ("ifrs-full", "NoncurrentAssets"),
+            ("ifrs-full", "NoncurrentLiabilities"),
+            ("us-gaap", "AssetsNoncurrent"),
+            ("us-gaap", "LiabilitiesNoncurrent"),
+            *COLUMNS_BY_NAME["total_current_assets"].concepts,
+            *COLUMNS_BY_NAME["total_current_liabilities"].concepts,
+        } == BALANCE_PRESENTATION_CONCEPTS
+        assert BALANCE_PRESENTATION_CONCEPTS <= MAPPED_CONCEPTS
 
 
 class TestCompanyFacts:
