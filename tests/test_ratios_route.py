@@ -1,4 +1,5 @@
-"""The ratios and scores of a listing, and GET /ratios/{ticker} and GET /scores/{ticker}.
+"""The statements, ratios and scores of a listing, and GET /statements/{ticker},
+GET /ratios/{ticker} and GET /scores/{ticker}.
 
 The statements are the fixed ones of ``tests/fixtures/ratios/statements.json`` (those of
 the FinanceToolkit reference values), read as the port gives them; the database is
@@ -13,10 +14,11 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
-from financials.statement_years import SEC, merge_years
+from financials.statement_years import SEC, YAHOO, StatementYear, merge_years
 from financials.statement_years_reader import StoredStatements
 from financials.xbrl_mapping import Figure, FiscalYear
 from main import app
+from ratios.inputs import ConceptChange, Line
 from ratios.market import market_inputs
 from valuation.fiscal_year_prices import Listing
 from valuation.ratios_service import RatiosError, RatiosService
@@ -87,6 +89,29 @@ class FakePrices:
         }
 
 
+class FakeLevels:
+    """The stored GNP price-level index of FRED, and its readings."""
+
+    ROWS = [
+        (date(1968, 1, 1), Decimal("18.246")),
+        (date(2023, 1, 1), Decimal("122.361")),
+        (date(2024, 1, 1), Decimal("125.496")),
+    ]
+
+    def __init__(self, rows=None, failure=None):
+        self.rows = self.ROWS if rows is None else rows
+        self.failure = failure
+        self.refreshed = 0
+
+    async def refresh(self):
+        self.refreshed += 1
+        return type("Load", (), {"reason": self.failure})()
+
+    async def series(self, area, start=None, end=None):
+        assert area == "USA"
+        return list(self.rows)
+
+
 def service(statements=None, prices=None) -> RatiosService:
     return RatiosService(statements or FakeStatements(), prices or FakePrices())
 
@@ -138,6 +163,69 @@ class TestService:
         # No rate stored at the end of 2024: no size, no score.
         assert result.years[1].scores["ohlson"].components["size"].reason.value == "no_fx_rate"
 
+    async def test_ohlson_reads_the_price_level_index_of_the_year_before(self):
+        levels = FakeLevels()
+        result = await RatiosService(FakeStatements(), FakePrices(), levels).scores("XYZ", years=2)
+        latest, before = (item.scores["ohlson"] for item in result.years)
+        index_2024 = Decimal("125.496") / Decimal("18.246") * 100
+        assert latest.components["size"].value == (Decimal("114388.1") / index_2024).ln()
+        assert "price-level index of 2024" in latest.notes[0]
+        # O about -0.63, a probability of about 35 %: above Ohlson's cut-off.
+        assert latest.zone == "likely_bankrupt"
+        assert float(latest.probability) == pytest.approx(0.3475790679818927)
+        assert "price-level index of 2023" in before.notes[0]
+        assert not result.price_level_missing
+        assert levels.refreshed == 0  # read again only when the service is told to
+
+    async def test_the_index_is_read_again_from_fred_once_per_request(self):
+        levels = FakeLevels()
+        statements = RatiosService(
+            FakeStatements(), FakePrices(), levels, refresh_price_levels=True
+        )
+        await statements.scores("XYZ", years=3)
+        assert levels.refreshed == 1
+
+    async def test_a_failed_reading_of_fred_keeps_the_stored_index(self):
+        levels = FakeLevels(failure="FRED did not answer")
+        statements = RatiosService(
+            FakeStatements(), FakePrices(), levels, refresh_price_levels=True
+        )
+        latest = (await statements.scores("XYZ", years=1)).years[0].scores["ohlson"]
+        assert latest.zone == "likely_bankrupt"
+        assert len(latest.notes) == 1
+
+    async def test_a_failed_reading_of_fred_without_index_stored_says_both(self):
+        levels = FakeLevels(rows=[], failure="FRED did not answer")
+        statements = RatiosService(
+            FakeStatements(), FakePrices(), levels, refresh_price_levels=True
+        )
+        result = await statements.scores("XYZ", years=1)
+        ohlson = result.years[0].scores["ohlson"]
+        assert ohlson.zone is None
+        assert ohlson.notes[1] == (
+            "no GNP price-level index stored: load it with scripts/load_short_rates.py "
+            "--source fred; last reading of FRED: FRED did not answer"
+        )
+        assert result.price_level_missing
+
+    async def test_the_index_of_an_earlier_year_is_said(self):
+        rows = [(date(1968, 1, 1), Decimal("18.246")), (date(2023, 1, 1), Decimal("122.361"))]
+        result = await RatiosService(FakeStatements(), FakePrices(), FakeLevels(rows)).scores(
+            "XYZ", years=1
+        )
+        ohlson = result.years[0].scores["ohlson"]
+        assert "price-level index of 2023" in ohlson.notes[0]
+        assert ohlson.notes[1] == (
+            "GNP price-level index of 2024 not published yet: the one of 2023 taken"
+        )
+        assert not result.price_level_missing
+
+    async def test_ohlson_without_store_of_the_index_says_so(self):
+        result = await service().scores("XYZ", years=1)
+        ohlson = result.years[0].scores["ohlson"]
+        assert ohlson.zone is None
+        assert ohlson.notes[1] == "no store of the GNP price-level index"
+
     async def test_a_bank_is_given_no_distress_or_manipulation_score(self):
         result = await service(FakeStatements(financial=True)).scores("JPM", years=1)
         scores = result.years[0].scores
@@ -149,6 +237,27 @@ class TestService:
             "piotroski",
         ):
             assert scores[name].reason.value == "financial_company", name
+
+    async def test_the_statements_of_each_fiscal_year_without_prices(self):
+        class NoMarket(FakePrices):
+            async def market(self, listing, years):
+                raise AssertionError("the statements read no share price")
+
+        result = await service(prices=NoMarket()).statement_lines("XYZ", years=2)
+        assert [year.period_end for year in result.years] == [
+            date(2025, 12, 31),
+            date(2024, 12, 31),
+        ]
+        assert (result.filing_source, result.financial_company) == (SEC, False)
+        assert result.years[0].lines["revenue"].value == Decimal("91877.9")
+
+    async def test_the_statements_of_no_listing_or_no_year(self):
+        with pytest.raises(RatiosError) as no_listing:
+            await service(prices=FakePrices(listing=False)).statement_lines("ACME")
+        assert no_listing.value.status == 404
+        with pytest.raises(RatiosError) as nothing:
+            await service(FakeStatements(years=[])).statement_lines("ACME")
+        assert nothing.value.status == 404
 
     async def test_no_listing_and_no_statements(self):
         with pytest.raises(RatiosError) as no_listing:
@@ -286,6 +395,83 @@ class TestRatiosRoute:
         )
 
 
+class TestStatementsRoute:
+    def test_the_lines_by_fiscal_year_with_their_source(self, client):
+        answer = client.get("/statements/xyz?years=2").json()
+        assert (answer["ticker"], answer["years_asked"], answer["statements"]) == (
+            "XYZ",
+            2,
+            {"filing": "sec"},
+        )
+        assert answer["financial_company"] is False
+        assert "positive amounts" in answer["signs"]
+        latest = answer["years"][0]
+        assert (latest["period_end"], latest["currency"], latest["primary_source"]) == (
+            "2025-12-31",
+            "USD",
+            "sec",
+        )
+        assert latest["classified_balance_sheet"] is True
+        assert latest["lines"]["capex"] == {
+            "value": 4902.3,
+            "source": "sec",
+            "concept": "capex",
+            "derived": False,
+        }
+        assert set(latest["lines"]) == set(DATA["years"]["2025-12-31"])
+        assert [year["period_end"] for year in answer["years"]] == ["2025-12-31", "2024-12-31"]
+
+    def test_a_derived_line_a_yahoo_line_and_a_changed_concept(self, client):
+        year = StatementYear(
+            date(2025, 12, 31),
+            "EUR",
+            SEC,
+            {
+                "revenue": Line(Decimal("10"), SEC, "Revenue"),
+                "income_before_tax": Line(
+                    Decimal("3"), SEC, "ProfitLoss + IncomeTaxExpense", derived=True
+                ),
+                "inventory": Line(Decimal("2"), YAHOO),
+            },
+            classified_balance_sheet=None,
+            warnings=("ppe_net read from another concept than in 2024",),
+            concept_changes={"ppe_net": ConceptChange("PropertyPlantAndEquipment", "Other")},
+        )
+        app.state.ratios_service = service(FakeStatements(years=[year], warnings=["note"]))
+        answer = client.get("/statements/XYZ").json()
+        lines = answer["years"][0]["lines"]
+        assert lines["income_before_tax"]["derived"] is True
+        assert lines["inventory"] == {
+            "value": 2.0,
+            "source": "yahoo",
+            "concept": None,
+            "derived": False,
+        }
+        assert answer["years"][0]["concept_changes"] == {
+            "ppe_net": {"previous": "PropertyPlantAndEquipment", "current": "Other"}
+        }
+        assert answer["years"][0]["warnings"] == ["ppe_net read from another concept than in 2024"]
+        assert answer["warnings"] == ["note"]
+
+    def test_never_cached(self, client):
+        client.get("/statements/XYZ")
+        assert app.state.redis_client.entries == {}
+
+    def test_a_bank_is_said(self, client):
+        app.state.ratios_service = service(FakeStatements(financial=True))
+        assert client.get("/statements/JPM").json()["financial_company"] is True
+
+    @pytest.mark.parametrize("query", ["years=0", "years=11"])
+    def test_parameters_refused(self, client, query):
+        assert client.get(f"/statements/XYZ?{query}").status_code == 422
+
+    def test_no_listing_and_no_service(self, client):
+        app.state.ratios_service = service(prices=FakePrices(listing=False))
+        assert client.get("/statements/ACME").status_code == 404
+        app.state.ratios_service = None
+        assert client.get("/statements/XYZ").status_code == 503
+
+
 class TestScoresRoute:
     def test_the_scores_by_fiscal_year_with_their_components(self, client):
         answer = client.get("/scores/XYZ?years=1").json()
@@ -306,6 +492,16 @@ class TestScoresRoute:
         assert oldest["beneish"]["value"] is None
         assert oldest["beneish"]["reason"] == "missing_components"
         assert oldest["beneish"]["components"]["sgi"]["reason"] == "no_previous_year"
+
+    def test_an_answer_without_the_price_level_index_is_not_kept(self, client):
+        app.state.ratios_service = RatiosService(
+            FakeStatements(), FakePrices(), FakeLevels(rows=[])
+        )
+        client.get("/scores/XYZ?years=1")
+        assert app.state.redis_client.entries == {}
+        app.state.ratios_service = RatiosService(FakeStatements(), FakePrices(), FakeLevels())
+        client.get("/scores/XYZ?years=1")
+        assert list(app.state.redis_client.entries) == ["scores:XYZ:1y:::"]
 
     def test_cached_under_its_own_key(self, client):
         client.get("/ratios/XYZ")
