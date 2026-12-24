@@ -1576,6 +1576,87 @@ class TestFactorExposureReadsTheListing:
         assert missing == (None, None, {})
 
 
+class TestEstimatedYearsOnPostgres:
+    """Revision 033, and what the estimated fiscal years of ``/ratios`` read."""
+
+    @staticmethod
+    def _columns(engine) -> list[tuple]:
+        with engine.connect() as connection:
+            rows = connection.execute(
+                text("""
+                    SELECT column_name::text, is_nullable::text, column_default
+                    FROM information_schema.columns
+                    WHERE table_schema = 'public' AND table_name = 'earnings_trend'
+                      AND column_name IN ('eps_currency', 'revenue_currency')
+                    ORDER BY column_name
+                """)
+            ).all()
+        return [tuple(row) for row in rows]
+
+    async def test_the_estimates_the_last_close_and_the_last_split(self, database_url, engine):
+        from valuation.estimates_reader import StoredEstimates
+        from valuation.fiscal_year_prices import FiscalYearPrices
+
+        with engine.begin() as connection:
+            connection.execute(
+                text("""
+                    INSERT INTO assets (id, ticker, name, currency, is_active, isin)
+                    VALUES (9378, 'ESTX', 'Estimates test', 'GBP', true, 'GB0000009378');
+                    INSERT INTO asset_listings
+                        (id, asset_id, ticker, exchange, currency, source, is_primary, is_active,
+                         created_at, updated_at)
+                    VALUES (93780, 9378, 'ESTX', 'XLON', 'GBX', 'csv', true, true, now(), now());
+                    INSERT INTO prices_eod
+                        (time, asset_id, asset_listing_id, close, resolution, split_ratio)
+                    VALUES
+                        ('2026-05-04 00:00+00', 9378, 93780, 900.0, '1D', 4),
+                        ('2026-09-29 00:00+00', 9378, 93780, 1000.0, '1D', 0),
+                        ('2026-09-30 00:00+00', 9378, 93780, 1100.0, '1D', NULL),
+                        ('2026-10-01 00:00+00', 9378, 93780, NULL, '1D', NULL),
+                        ('2026-10-02 00:00+00', 9378, 93780, 9900.0, '1W', NULL);
+                    INSERT INTO earnings_trend (asset_id, period, period_end, eps_avg)
+                    VALUES (9378, '0y', DATE '2026-12-31', 2.5), (9378, '0q', DATE '2026-12-31', 1);
+                """)
+            )
+        _alembic(database_url, "downgrade", "032")
+        assert self._columns(engine) == []
+        _alembic(database_url, "upgrade", "head")
+        assert self._columns(engine) == [
+            ("eps_currency", "YES", None),
+            ("revenue_currency", "YES", None),
+        ]
+
+        async_engine = create_async_engine(
+            database_url.replace("postgresql://", "postgresql+asyncpg://", 1), poolclass=NullPool
+        )
+        factory = async_sessionmaker(async_engine)
+        prices = FiscalYearPrices(factory, None)
+        try:
+            [before] = await StoredEstimates(factory).read(9378)
+            with engine.begin() as connection:
+                connection.execute(
+                    text("UPDATE earnings_trend SET eps_currency = 'USD' WHERE asset_id = 9378")
+                )
+            [estimate] = await StoredEstimates(factory).read(9378)
+            listing = await prices.listing("ESTX", None, None, None)
+            close = await prices.last_close(listing)
+            split = await prices.last_split(93780, date(2025, 12, 31))
+            none_since = await prices.last_split(93780, date(2026, 5, 4))
+        finally:
+            await async_engine.dispose()
+
+        assert before.eps_currency is None  # unknown, never the currency of the listing
+        assert (estimate.period, estimate.period_end, estimate.eps, estimate.eps_currency) == (
+            "0y",
+            date(2026, 12, 31),
+            Decimal("2.5"),
+            "USD",
+        )
+        # The last daily bar with a close, in pounds.
+        assert (close.price, close.day, close.currency) == (Decimal(11), date(2026, 9, 30), "GBP")
+        assert (split, none_since) == (date(2026, 5, 4), None)
+
+
 class TestSecCikOnPostgres:
     """``financials.sec_cik``: the CIK kept in the ``SEC`` mapping of the instrument."""
 
@@ -4247,3 +4328,88 @@ class TestSingleAssetMappingOnPostgres:
             with engine.begin() as connection:
                 connection.execute(text("DELETE FROM asset_mappings WHERE asset_id = 9101"))
                 connection.execute(text("DELETE FROM assets WHERE id = 9101"))
+
+
+class TestSuffixedTickerHomonymsOnPostgres:
+    """Issue #101: suffixed ticker place filter and homonym ordering on PostgreSQL."""
+
+    IDS = (9201, 9202, 9203, 9204)
+
+    CATALOGUE = """
+        INSERT INTO assets (id, ticker, name, quote_type, is_active, isin) VALUES
+         (9201, 'MC', 'Moelis & Co', 'STOCK', true, 'US60786M1053'),
+         (9202, 'MOH', 'LVMH', 'STOCK', true, 'FR0000121014'),
+         (9203, 'SAN', 'Banco Santander', 'STOCK', true, 'ES0113900J37'),
+         (9204, 'SAN', 'Sanofi', 'STOCK', true, 'FR0000120578');
+        INSERT INTO asset_listings
+         (id, asset_id, ticker, exchange, currency, source, is_primary, is_active,
+          created_at, updated_at)
+        VALUES
+         (9211, 9201, 'MC', '', 'USD', 'csv_import', true, true, now(), now()),
+         (9212, 9201, '17M', '', 'EUR', 'csv_import', false, true, now(), now()),
+         (9213, 9202, 'MC', '', 'EUR', 'csv_import', false, true, now(), now()),
+         (9214, 9203, 'SAN', '', 'EUR', 'csv_import', true, true, now(), now()),
+         (9215, 9204, 'SAN', '', 'EUR', 'csv_import', true, true, now(), now());
+        INSERT INTO asset_mappings
+         (id, asset_id, asset_listing_id, provider_name, provider_ticker, source,
+          is_active, failure_count, created_at, updated_at)
+        VALUES
+         (9221, 9203, 9214, 'YahooFinance', 'SAN.PA', 'csv_import', true, 0, now(), now());
+    """
+
+    @classmethod
+    def _clean(cls, engine) -> None:
+        with engine.begin() as connection:
+            connection.execute(
+                text("DELETE FROM asset_mappings WHERE asset_id IN (9201, 9202, 9203, 9204)")
+            )
+            connection.execute(
+                text("DELETE FROM asset_listings WHERE asset_id IN (9201, 9202, 9203, 9204)")
+            )
+            connection.execute(text("DELETE FROM assets WHERE id IN (9201, 9202, 9203, 9204)"))
+
+    def test_suffixed_tickers_and_homonyms_resolve_consistently_on_postgres(self, engine):
+        from unittest.mock import MagicMock
+
+        from sqlalchemy.orm import sessionmaker
+
+        from database.assets import AssetRepository
+        from database.price_series import resolve_price_series
+        from valuation.dcf_service import DCFService
+
+        Session = sessionmaker(bind=engine)
+        self._clean(engine)
+        try:
+            with engine.begin() as connection:
+                connection.execute(text(self.CATALOGUE))
+
+            repository = AssetRepository(engine, Session)
+            dcf = DCFService(MagicMock())
+
+            for ticker, expected_id in (("MC.PA", 9202), ("SAN.PA", 9204), ("SAN.MC", 9203)):
+                context = repository.get_asset_context(ticker=ticker)
+                assert context is not None and context["details"]["asset_id"] == expected_id
+                with Session() as session:
+                    series = resolve_price_series(session, ticker)
+                    assert series is not None and series.asset_id == expected_id
+                    asset = dcf._find_asset_by_ticker(session, ticker)
+                    assert asset is not None and asset.id == expected_id
+
+            # Once verified, the stored Yahoo symbol overrides the ISIN country tie-break.
+            with engine.begin() as connection:
+                connection.execute(
+                    text("""
+                        UPDATE asset_mappings
+                           SET source = 'isin_search', last_verified_at = now()
+                         WHERE id = 9221
+                    """)
+                )
+            context = repository.get_asset_context(ticker="SAN.PA")
+            assert context is not None and context["details"]["asset_id"] == 9203
+            with Session() as session:
+                series = resolve_price_series(session, "SAN.PA")
+                assert series is not None and series.asset_id == 9203
+                asset = dcf._find_asset_by_ticker(session, "SAN.PA")
+                assert asset is not None and asset.id == 9203
+        finally:
+            self._clean(engine)
