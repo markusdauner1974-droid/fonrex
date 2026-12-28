@@ -42,8 +42,9 @@ one site and a fraction on another. Fonrex fixes this on your own machine.
 
 - **European listings done right.** `AIR.PA` is Airbus, never AAR Corp. Prices are stored per
   listing, in its currency, dated by trading session; one ISIN can have many listings.
-- **Every figure says where it comes from.** Fundamentals are cross-checked between sources;
-  values that disagree with the others are rejected, and each answer names its sources.
+- **Every figure says where it comes from.** Ratios and per-share figures are checked against
+  a plausible range and against the sources publishing the same quantity; a value that fails is
+  rejected, and each answer names its sources.
 - **Valuation and research built in.** DCF with the risk-free rate of the right currency
   (FRED for USD, ECB for EUR, the OECD 10-year yields for the other currencies it covers),
   Fama/French factor exposure, technical indicators.
@@ -175,7 +176,8 @@ Finance, deduplicated by URL and by title similarity.
 | Factors and rates | `GET /factors` · `GET /factors/{dataset}` · `GET /factors/exposure/{ticker}` · `GET /risk/{ticker}` · `GET /ratios/{ticker}` · `GET /scores/{ticker}` · `GET /statements/{ticker}` · `GET /macro/rates` · `GET /macro/indicators` · `GET /macro/indicators/{indicator}` · `GET /macro/treasury/curve` · `GET /macro/treasury/series` · `GET /cot/signals` · `GET /cot/extremes` |
 | Technical analysis | `GET /technical/{ticker}` · `GET /technical/{ticker}/multi` · `GET /technical/{ticker}/chart` · `GET /technical/screen` |
 | News | `GET /news/{ticker}` · `GET /news/feed` |
-| Assets | `GET /assets/by-isin/{isin}` · `GET /listings` |
+| Calendar | `GET /calendar` (upcoming ex-dividend and earnings dates) |
+| Assets | `GET /assets/by-isin/{isin}` · `GET /listings` · `PUT /listings/{ticker}/listed-since` |
 | Data quality | `GET /health/providers` · `GET /health/alerts` · `POST /health/canary/run` · `GET /health/stats` |
 
 Every route requires an API key, sent as `X-API-KEY` or `Authorization: Bearer`. Keys listed

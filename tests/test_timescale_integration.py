@@ -2969,7 +2969,7 @@ class TestRiskOnPostgres:
             "traded closes, dividends not included"
         ]
         oecd.assert_not_awaited()
-        assert missing == (None, {})
+        assert missing == (None, {}, None)
 
 
 class TestCotTablesOnPostgres:
@@ -4413,3 +4413,119 @@ class TestSuffixedTickerHomonymsOnPostgres:
                 assert asset is not None and asset.id == 9203
         finally:
             self._clean(engine)
+
+
+class TestListedSince:
+    """Migration 034 and the bars since the exchange listing, on PostgreSQL."""
+
+    def test_the_date_is_unknown_for_the_stored_listings_and_goes_with_its_source(self, engine):
+        with engine.connect() as connection:
+            known = connection.execute(
+                text("SELECT count(*) FROM asset_listings WHERE listed_since IS NOT NULL")
+            ).scalar()
+        assert known == 0
+        with pytest.raises(IntegrityError), engine.begin() as connection:
+            connection.execute(
+                text("UPDATE asset_listings SET listed_since = '2024-01-09' WHERE id = 20")
+            )
+
+    async def test_a_date_is_stored_and_read_back(self, engine, database_url):
+        from database.listed_since import ListedSinceRepository
+
+        async_engine = create_async_engine(
+            database_url.replace("postgresql://", "postgresql+asyncpg://"), poolclass=NullPool
+        )
+        factory = async_sessionmaker(async_engine, expire_on_commit=False)
+        dates, query = ListedSinceRepository(factory), QueryService(session_factory=factory)
+        try:
+            stored = await dates.store("AAPL", date(2024, 1, 9), exchange="NASDAQ")
+            assert (stored.listed_since, stored.source) == (date(2024, 1, 9), "manual")
+            refused = await dates.store("AAPL", date(2020, 1, 1), exchange="NASDAQ", source="sec")
+            assert refused.listed_since == date(2024, 1, 9)
+
+            since = await query.get_listed_since("AAPL", exchange="NASDAQ")
+            assert since == date(2024, 1, 9)
+            bars = await query.get_history("AAPL", start_date=since, exchange="NASDAQ")
+            every = await query.get_history("AAPL", exchange="NASDAQ")
+            assert bars and min(session_date(bar["time"]) for bar in bars) >= since
+            assert len(every) > len(bars)  # no bar was deleted
+        finally:
+            await dates.store("AAPL", None, exchange="NASDAQ")
+            await async_engine.dispose()
+
+
+class TestEventCalendarOnPostgres:
+    """Migration 035 and the reader of ``/calendar``, on PostgreSQL."""
+
+    COLUMNS = (
+        "next_earnings_start",
+        "next_earnings_end",
+        "next_earnings_estimated",
+        "event_dates_read_at",
+    )
+
+    def _columns(self, engine):
+        with engine.connect() as connection:
+            return set(
+                connection.execute(
+                    text("""
+                        SELECT column_name FROM information_schema.columns
+                        WHERE table_name = 'fundamentals_highlights'
+                    """)
+                ).scalars()
+            )
+
+    async def test_the_events_are_read_by_date(self, engine, database_url):
+        from database.event_calendar import EventCalendarRepository, EventType
+
+        async_engine = create_async_engine(
+            database_url.replace("postgresql://", "postgresql+asyncpg://"), poolclass=NullPool
+        )
+        calendar = EventCalendarRepository(async_sessionmaker(async_engine, expire_on_commit=False))
+        window = {"start": date(2030, 1, 1), "end": date(2030, 1, 31), "today": date(2030, 1, 1)}
+        try:
+            with engine.begin() as connection:
+                connection.execute(
+                    text("""
+                        INSERT INTO fundamentals_highlights
+                            (id, asset_id, fetched_at, source, dividend_ex_date,
+                             next_earnings_start, next_earnings_end, next_earnings_estimated,
+                             event_dates_read_at)
+                        VALUES
+                            (9351, 1, '2039-12-01', 'yfinance', '2030-01-09', NULL, NULL, NULL,
+                             '2029-12-01'),
+                            (9352, 2, '2038-12-01', 'yfinance', '2030-01-02', NULL, NULL, NULL,
+                             '2029-12-01'),
+                            (9353, 2, '2039-12-01', 'yfinance', '2029-11-12', '2029-12-30',
+                             '2030-01-03', true, '2029-12-01')
+                    """)
+                )
+            every = await calendar.read(**window)
+            assert [(event.type, event.date) for event in every.events] == [
+                (EventType.EARNINGS, date(2029, 12, 30)),
+                (EventType.EX_DIVIDEND, date(2030, 1, 9)),
+            ]
+            assert every.events[0].estimated is True
+            assert every.events[1].ticker == "VWRA"  # its primary listing
+
+            asked = await calendar.read(**window, tickers=["AAPL", "NOPE"])
+            assert [event.ticker for event in asked.events] == ["AAPL"]
+            assert [(item.ticker, item.reason.value) for item in asked.missing] == [
+                ("NOPE", "unknown_ticker"),
+                ("AAPL", "past"),
+            ]
+        finally:
+            with engine.begin() as connection:
+                connection.execute(
+                    text("DELETE FROM fundamentals_highlights WHERE id IN (9351, 9352, 9353)")
+                )
+            await async_engine.dispose()
+
+    def test_the_downgrade_drops_the_columns_and_the_upgrade_adds_them(self, engine, database_url):
+        assert set(self.COLUMNS) <= self._columns(engine)
+        _alembic(database_url, "downgrade", "034")
+        try:
+            assert not set(self.COLUMNS) & self._columns(engine)
+        finally:
+            _alembic(database_url, "upgrade", "head")
+        assert set(self.COLUMNS) <= self._columns(engine)

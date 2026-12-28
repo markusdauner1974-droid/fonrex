@@ -165,6 +165,10 @@ class AssetListing(Base):
     source = Column(String(50), default="manual", nullable=False)
     is_primary = Column(Boolean, default=False, nullable=False)
     is_active = Column(Boolean, default=True, nullable=False)
+    # First session on the exchange, and who gave it. NULL = unknown: bars of before
+    # (over the counter) may be stored. Written by database/listed_since.py only.
+    listed_since = Column(Date, nullable=True)
+    listed_since_source = Column(String(50), nullable=True)
     created_at = Column(DateTime(timezone=True), default=utc_now, nullable=False)
     updated_at = Column(DateTime(timezone=True), default=utc_now, onupdate=utc_now, nullable=False)
 
@@ -174,6 +178,10 @@ class AssetListing(Base):
     __table_args__ = (
         UniqueConstraint(
             "asset_id", "ticker", "exchange", "currency", name="uq_asset_listing_identity"
+        ),
+        CheckConstraint(
+            "(listed_since IS NULL) = (listed_since_source IS NULL)",
+            name="ck_asset_listings_listed_since_source",
         ),
         Index("idx_asset_listings_ticker_identity", "ticker", "exchange", "currency"),
         Index("idx_asset_listings_asset", "asset_id"),
@@ -374,6 +382,14 @@ class FundamentalsHighlights(Base):
     dividend_ex_date = Column(Date)
     dividend_pay_date = Column(Date)
     payout_ratio = Column(Numeric(10, 6))
+
+    # Next earnings report: its day, or the days it is expected between (the same day twice
+    # when one is given). estimated: NULL when the source does not say.
+    next_earnings_start = Column(Date)
+    next_earnings_end = Column(Date)
+    next_earnings_estimated = Column(Boolean)
+    # When the event dates (dividend and earnings) were read; fetched_at moves with any update.
+    event_dates_read_at = Column(DateTime(timezone=True))
 
     # Technical
     beta = Column(Numeric(8, 4))

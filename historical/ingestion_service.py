@@ -177,6 +177,7 @@ class HistoricalIngestionService:
             fetch_start,
             fetch_end,
             force_refresh,
+            source,
         )
         if outcome.error:
             return await stop("failed", outcome.error)
@@ -194,7 +195,7 @@ class HistoricalIngestionService:
             await record_scheme(self.db_service.get_session, listing_id, resolution)
 
         # 7. Invalidate the Redis cache
-        await self._invalidate_cache(ticker)
+        await self.invalidate_cache(ticker)
 
         # 8. Log the operation
         duration_ms = int((time.time() - start_time) * 1000)
@@ -385,7 +386,7 @@ class HistoricalIngestionService:
         finally:
             session.close()
 
-    async def _invalidate_cache(self, ticker: str):
+    async def invalidate_cache(self, ticker: str):
         """Drop every cached answer computed from the prices of this ticker.
 
         The price routes, the indicators and the valuation each keep their own

@@ -247,10 +247,12 @@ class TestReadOnlyKeys:
             ("GET", "/macro/treasury/curve", True),
             ("POST", "/cot/refresh", False),
             ("GET", "/cot/signals", True),
+            ("GET", "/calendar", True),
             ("POST", "/sec/AAPL/refresh", False),
             ("POST", "/realtime/subscribe", False),
             ("DELETE", "/realtime/subscribe/AIR.PA", False),
             ("PUT", "/fundamental", False),
+            ("PUT", "/listings/CELH/listed-since", False),
             ("PATCH", "/fundamental", False),
         ],
     )

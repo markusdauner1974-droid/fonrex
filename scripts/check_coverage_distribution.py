@@ -34,12 +34,19 @@ MODULE_THRESHOLDS = {
     "historical/yahoo_symbols.py": 96.0,
     "monitoring/canary_catalog.py": 82.0,
     "monitoring/canary_monitor.py": 44.0,
+    # Keys, units and quantities of the checked figures: every branch tested.
+    "monitoring/figures.py": 100.0,
     "monitoring/price_ranges.py": 85.0,
     "realtime/connection_manager.py": 80.0,
     "technical/calculation_engine.py": 70.0,
     # Price series: one rule to resolve a ticker, one key, session dates.
     "database/price_series.py": 98.0,
     "database/query.py": 70.0,
+    # Day a listing started on its exchange: one set by hand is never overwritten.
+    "database/listed_since.py": 100.0,
+    # Upcoming ex-dividend and earnings dates: the window, and why a date is not known.
+    "database/event_calendar.py": 100.0,
+    "financials/enrichment/event_dates.py": 100.0,
     "database/technical.py": 95.0,
     "technical/indicator_service.py": 70.0,
     "use_cases/fundamentals.py": 75.0,

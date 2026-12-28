@@ -177,6 +177,7 @@ How far each feature follows this split today:
 | Commitments of Traders | `routers/cot.py` | `macro/cot_reports.py` | No — the router calls the service directly |
 | Factors | `routers/factors.py` | `factors/store.py`, `factors/french_library.py`, `factors/exposure.py` | No — the router calls the factor library directly |
 | Risk | `routers/risk.py` | `risk/service.py`, `risk/metrics.py`, `macro/risk_free_rates.py` | No — the router calls the service directly; the metrics are pure calculations |
+| Calendar | `routers/calendar.py` | `database/event_calendar.py` | No — the router calls the repository directly |
 | Ratios and scores | `routers/ratios.py`, `routers/scores.py`, `routers/statements.py` | `valuation/ratios_service.py`, `financials/statement_years_reader.py`, `valuation/fiscal_year_prices.py`, `ratios/`, `scores/` | Partly — the engines read values only, and their packages may import no framework or store (`tests/test_exception_boundaries.py`); the service reads the database through two adapters |
 | Operations | `routers/admin.py` | `database/maintenance.py`, `cache/service.py` | No |
 | OpenBB | `routers/openbb.py` | calls the route functions of the other routers | — |
@@ -233,6 +234,8 @@ Detailed domain designs live in `docs/` (loaded on demand so this file stays foc
 | `database/price_series.py` | The one rule that turns a ticker into a price series (instrument + listing), and the session-date convention of `prices_eod.time`. Used by the API paths that read or write a price series (ingestion, history, EOD, technical indicators, canary price ranges); the Zipline bundle ranks listings with its own query. |
 | `database/isin.py` | `clean_yahoo_isin`: the ISIN field of a Yahoo answer, `None` for a placeholder (`-`, `N/A`…). Shared by the enrichment, the import and the profile write, which refuses metadata whose ISIN is another instrument's. |
 | `database/ticker_suffix.py` | The places named by Yahoo suffixes (`.PA`, `.DE`, `.L`…): exchange codes and currencies. A ticker looked up without its suffix designates a listing on that place only. |
+| `database/listed_since.py` | The day a listing started on its exchange (`asset_listings.listed_since`) and its one writer: a date set by hand is replaced by hand only. |
+| `database/event_calendar.py` | The upcoming ex-dividend and earnings dates of the instruments, read from `fundamentals_highlights`; a date not known for a ticker asked by name is reported with its reason, never guessed. |
 | `database/query.py` | Async queries for the history of a listing from `prices_eod` or the `prices_weekly` / `prices_monthly` aggregates. |
 | `database/schemas.py` | Internal Pydantic schemas for database entities (e.g., `PriceEOD`). |
 | `historical/ingestion_service.py` | Orchestration of an ingestion: listing, verified source symbol, missing range, fetch, write, cache invalidation, log. |
@@ -256,6 +259,7 @@ Detailed domain designs live in `docs/` (loaded on demand so this file stays foc
 | `financials/provider_runner.py` | Parallel orchestration of fundamental providers with mappings, timeouts, `raw_providers`, and optional injection of `ValidationLayer` for real-time outlier filtering. |
 | `financials/enrichment/adapters.py` | Concrete yfinance adapters and ticker normalization injected into use cases by the HTTP router. |
 | `financials/enrichment/yfinance_enricher.py` | Deep enrichment from Yahoo: fills the blank profile fields of the asset (`profile_metadata`, shared with `fetch_yfinance_data`), writes highlights, financial statements, earnings history, analyst ratings, ESG scores, earnings trend and shares history. It writes no GICS classification (`gic_*` columns). After the statements it asks `stockanalysis_quarters` for the quarters Yahoo does not keep. |
+| `financials/enrichment/event_dates.py` | The next earnings report in Yahoo's info (its day at the exchange, estimated or not), never the last one. |
 | `financials/enrichment/statement_store.py` | The one place a statement row reaches the database: one row per asset, statement type, frequency and period end. `upsert_rows` replaces what is stored for a period; `insert_rows` uses `ON CONFLICT DO NOTHING` on the key, so the database decides and a stored period is never overwritten. Both producers (the Yahoo enrichment and the stockanalysis backfill) go through it, so they cannot disagree about what a row is. |
 | `financials/providers/stockanalysis.py` | The quarterly income statement of one listing, read from stockanalysis.com: `url_for` builds the page path from the Yahoo suffix (an index, an empty symbol or a separator has none), `parse` reads the table, and `StockAnalysisQuarters` applies the HTTP policy of the project. The scale and the currency are taken from the page ("Financials in millions EUR"); a page that states no scale, a row whose cell count does not match the dates above it, a header row that names one period end twice and periods that step in six months are refused. Registered in `SPECIALIZED_PROVIDER_SPECS` and not in `PROVIDER_SPECS`: `/health` reports an import failure, `/fundamental` never calls it, because a quarter cannot come out of a snapshot of ratios. |
 | `financials/enrichment/stockanalysis_quarters.py` | The database side of that reader: `backfill` asks the source for the periods `financial_statements` is missing and writes them through the insert-only store, `as_rows` builds the rows (a period within ten days of a stored one counts as the same quarter, so a 52/53-week fiscal calendar is not stored twice), `stored_quarters` reads what the table holds. Off by default (`STOCKANALYSIS_MIN_QUARTERS=0`: the site's terms forbid automated collection). An asset without any income statement is never asked, a page in another currency than the stored statements is refused, and an attempt that added nothing keeps that asset quiet for `STOCKANALYSIS_COOLDOWN_SECONDS` (process memory, per worker). |
@@ -351,6 +355,7 @@ Detailed domain designs live in `docs/` (loaded on demand so this file stays foc
 | `monitoring/ports.py` | Persistence contracts required by validation and canary controls. |
 | `monitoring/canary_catalog.py` | Canary assets catalog, market compatibilities, and provider deferred import registry. |
 | `monitoring/price_ranges.py` | Statistical calculation, concurrent locking, and TTL caching of dynamic price ranges. |
+| `monitoring/figures.py` | Reads and clears a checked figure under the keys of its provider (Yahoo's are those of `yfinance`), and tells which figures of the same name are the same quantity (trailing, estimate, quarter; currency of an amount). |
 | `monitoring/units.py` | Declares which fields each provider returns as percentages, and converts them to ratios before validation. |
 | `monitoring/validation_layer.py` | Real-time validation of provider values: range checks, inter-provider consensus, and logging via an injected port. |
 | `monitoring/canary_monitor.py` | Daily orchestration of canary controls, aggregates, and alerts via ports. |
@@ -361,6 +366,7 @@ Detailed domain designs live in `docs/` (loaded on demand so this file stays foc
 | `routers/sec.py` | HTTP routes of the annual statements filed with the SEC: statements, check against Yahoo, refresh; the instrument of the ticker, then its verified CIK. |
 | `routers/esef.py` | HTTP routes of the ESEF filings of European listed companies: statements, check against Yahoo, filings, refresh; the instrument of the ticker, then its verified LEI. |
 | `routers/risk.py` | HTTP route of the risk of a listing, its answer kept 6 hours in Redis under a key holding every parameter. |
+| `routers/calendar.py` | HTTP route of the upcoming ex-dividend and earnings dates, of the catalogue or of some tickers; not cached (an enrichment would leave a cached answer behind). |
 | `routers/ratios.py` | HTTP route of the ratios of a listing by fiscal year, its answer kept 24 hours in Redis under a key holding every parameter, 5 minutes when an enrichment may complete it (`cache_ttl`, on the most recent fiscal year and the estimates), not kept without an exchange rate. |
 | `routers/scores.py` | HTTP route of the quality and distress scores of a listing by fiscal year, cached as the ratios; an answer whose Ohlson score lacks the price-level index is not kept. |
 | `routers/statements.py` | HTTP route of the statement lines the ratios and scores read, by fiscal year, each with its source, concept and whether it is derived; not cached (an enrichment would leave a cached answer behind). |
@@ -388,21 +394,23 @@ Every route of the application is listed here, and `tests/test_docs_consistency.
 | GET | `/apps.json` | OpenBB Workspace pre-assembled dashboards. No key required |
 | GET | `/assets/by-isin/{isin}` | Asset and all its listings by ISIN |
 | GET | `/listings` | Search for listings (ticker/isin/exchange/currency) |
-| GET | `/eod/{ticker}` | EOD prices of a listing from `prices_eod`, with the dividend per share of each session (`Dividends`), JSON or CSV, by `period` or `from`/`to`; ingests the listing when nothing is stored for the request; `currency` / `exchange` choose one listing among those sharing the ticker |
+| PUT | `/listings/{ticker}/listed-since` | Sets by hand the day a listing started on its exchange (`{"listed_since": "2017-05-24"}`, `null` forgets it); `currency` / `exchange` / `isin` choose the listing |
+| GET | `/calendar` | Upcoming ex-dividend and earnings dates read by the last enrichment, by date (`from` today and `to` 30 days later by default, 366 days at most; `type` = `ex_dividend` or `earnings`; `tickers`, 50 at most; `limit`); `estimated` and `read_at` for each event, `missing` for the tickers asked whose date is not known |
+| GET | `/eod/{ticker}` | EOD prices of a listing from `prices_eod`, with the dividend per share of each session (`Dividends`), JSON or CSV, by `period` or `from`/`to`; ingests the listing when nothing is stored for the request; `currency` / `exchange` choose one listing among those sharing the ticker; `since_listing=true` leaves out the bars of before the day the listing started on its exchange, and answers 422 when that day is unknown |
 | POST | `/cache/clear` | Deletes the cached `/eod` answers (`eod:*` keys) — not the other caches |
 | POST | `/cache/clear/{ticker}` | Deletes the cached `/eod` answers of one ticker |
 | GET | `/cache/stats` | Redis information and the `/eod` entries per ticker |
 | GET | `/database/stats` | Database statistics |
 | GET | `/database/tickers` | Tickers that have stored prices, with their first and last dates, row count and last ingestion |
 | GET | `/database/ticker/{ticker}` | Specific ticker statistics in the database |
-| POST | `/database/cleanup` | Deletes prices older than `days_to_keep` days (default 730, between 30 and 36500 — a smaller value is refused, it would empty the history) and logs older than 30 days; `dry_run: true` only counts |
+| POST | `/database/cleanup` | Deletes prices older than `days_to_keep` days (required, between 30 and 36500 — a smaller value is refused, it would empty the history) and logs older than 30 days; `dry_run: true` only counts |
 | GET | `/fundamental` | Multi-provider fundamentals (see below), cached 1 hour |
 | GET | `/fundamental/deep` | Deep fundamentals (highlights, financial statements, earnings, ratings) |
 | GET | `/stocks` | Legacy: name, sector and price of ten US large caps, read from Yahoo at each call |
 | GET | `/stocks/{ticker}/financials` | Legacy aggregator (`financials/service.py`): Yahoo by ticker, then BourseDirect by ISIN, merged; cached 24 h |
 | POST | `/historical/ingest` | Triggering a unit ingestion (`currency` / `exchange` choose the listing; `force_refresh` replaces the series and looks the source symbol up again) |
 | POST | `/historical/ingest/bulk` | Bulk ingestion with concurrency control (the primary listing of each ticker) |
-| GET | `/ticker/{symbol}/history` | OHLCV history of a listing with the dividend per share of each session (`dividend`), read from the database only (no ingestion); `currency` / `exchange` choose the listing |
+| GET | `/ticker/{symbol}/history` | OHLCV history of a listing with the dividend per share of each session (`dividend`), read from the database only (no ingestion); `currency` / `exchange` choose the listing; `since_listing=true` leaves out the bars of before the day the listing started on its exchange, and answers 422 when that day is unknown |
 | GET | `/insider-transactions/{ticker}` | SEC EDGAR insider transactions (Form 4) |
 | GET | `/etf/{isin}/details` | ETF details from JustETF |
 | GET | `/index/{index_name}/constituents` | Index constituents (S&P500, CAC40, NASDAQ100, DAX) |
@@ -508,8 +516,8 @@ What is cached, and for how long:
 
 | Answer | Key | Lifetime | Where the lifetime is set |
 | --- | --- | --- | --- |
-| `GET /eod/{ticker}` | `eod:{TICKER}:{period}:…` | 86 400 s (24 h) | `CacheService`, category `eod` |
-| `GET /ticker/{symbol}/history` | `history:{SYMBOL}:…` | 86 400 s (24 h) | `CacheService`, category `history` |
+| `GET /eod/{ticker}` | `eod:{TICKER}:{period}:…`, with the listing day when `since_listing` is asked | 86 400 s (24 h) | `CacheService`, category `eod` |
+| `GET /ticker/{symbol}/history` | `history:{SYMBOL}:…`, with the listing day when `since_listing` is asked | 86 400 s (24 h) | `CacheService`, category `history` |
 | `GET /fundamental` | `fundamental:{ticker}:{exchange}:{currency}:{fmt}:{providers}` | 3 600 s (1 h) | `use_cases/fundamentals.py` |
 | `GET /fundamental/deep` | `deep:{asset_id}` (every section) | 86 400 s (24 h) | `CacheService`, category `highlights` |
 | `GET /insider-transactions/{ticker}` | `insider_transactions:{TICKER}:limit-{limit}` | 43 200 s (12 h) | `CacheService`, category `insider_transactions` |
@@ -601,6 +609,8 @@ Every file of `alembic/versions/` is listed here (`tests/test_docs_consistency.p
 | 031 | `031_single_asset_mapping.py` | Data correction then guard: an instrument keeps a single mapping of no listing (`asset_listing_id IS NULL`) per provider, one written by hand before the others, then an active one, then the oldest (lowest `id`), and the duplicates that concurrent news requests could store are deleted; the partial unique index `uq_asset_mappings_asset_provider` on `asset_mappings (asset_id, provider_name) WHERE asset_listing_id IS NULL` then refuses a second one. The downgrade drops the index and leaves the data alone. |
 | 032 | `032_prices_eod_dividend.py` | `prices_eod` gains two nullable columns with no default: `dividend` (cash dividend per share, on its ex-date) and `split_ratio`. No bar is rewritten: `NULL` means unknown, `0` none. `price_series_adjustments.scheme` goes from 40 to 80 characters. The downgrade drops the two columns, creates the compression and refresh policies of the prices again with their settings of migration 014, and deletes the recorded schemes longer than 40 characters (their series are fetched again in full). |
 | 033 | `033_estimate_currencies.py` | `earnings_trend` gains two nullable columns with no default, `eps_currency` and `revenue_currency` (Yahoo's own, which may differ from each other). No row is rewritten: `NULL` means unknown until the next enrichment. The downgrade drops them. |
+| 034 | `034_listing_listed_since.py` | `asset_listings` gains two nullable columns with no default, `listed_since` (first session on the exchange) and `listed_since_source` (`manual`: set by hand), kept together by a check. No row is rewritten and no bar is touched: `NULL` means unknown. The downgrade drops them, and the dates set by hand with them. |
+| 035 | `035_next_earnings_dates.py` | `fundamentals_highlights` gains four nullable columns with no default: `next_earnings_start`, `next_earnings_end`, `next_earnings_estimated` and `event_dates_read_at`. No row is rewritten: `NULL` means unknown until the next enrichment. The downgrade drops them. |
 
 ## Vigilance Points
 
@@ -630,7 +640,7 @@ Every file of `alembic/versions/` is listed here (`tests/test_docs_consistency.p
 Behaviours observed in the code that a reader should not have to discover. They are not rules to preserve: each one is a candidate for a fix, and this list must shrink with them.
 
 - **`/eod` and stale prices.** `GET /eod/{ticker}` ingests only when it finds nothing; refreshing a series is an explicit `POST /historical/ingest`. The gap detection considers a series up to date when its last bar is today's or yesterday's.
-- **Retention.** `POST /database/cleanup` keeps 730 days by default while an ingestion loads ten years: calling it with the default removes most of what was ingested. `news_articles` is never purged.
+- **Retention.** `POST /database/cleanup` applies one `days_to_keep` to every listing, and an ingestion loads ten years by default: a smaller value removes a part of what was ingested (`dry_run: true` counts it first). `news_articles` is never purged.
 - **Cache administration.** `POST /cache/clear` only removes `/eod` answers.
 - **Yahoo outside the verified symbol.** The delayed quote of `/quote` and `/quotes`, the Yahoo news provider and `/stocks/*` ask Yahoo for the ticker as typed. For a ticker that names another instrument on Yahoo, they describe that other instrument. The end-of-day prices, `/fundamental`, `/fundamental/deep` and the enrichment started by the import do not have this flaw.
 - **Ambiguous tickers.** Without `currency` / `exchange`, a ticker shared by several listings resolves to one of them by rule, not by intent, and not by the same rule for prices and for fundamentals (see [Identity Resolution](docs/data-model.md#identity-resolution)); the bulk ingestion, the technical and real-time routes, `/fundamental/deep` and the Zipline bundle cannot name a listing.
